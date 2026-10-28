@@ -95,6 +95,40 @@ def main(args=None):
     model.to(dist_util.dev())
     model.eval()  # disable random masking
 
+    # Init (imports, dataset, model + checkpoint load) done; sampling starts below.
+    # Lets run_text2hugs.py split init from runtime (see pipeline_profiling.mark_ready).
+    _ready_file = os.environ.get('PIPELINE_READY_FILE')
+    if _ready_file:
+        import time as _time
+        with open(_ready_file, 'w') as _f:
+            _f.write(repr(_time.time()))
+
+    # --overlap mode (run_text2hugs.py): this process was launched before the prompt
+    # existed (with a placeholder --text_prompt) so model loading overlaps speech-to-text
+    # and the LLM step. Pull the real prompt from the pipeline bus now.
+    _bus_cfg = os.environ.get('PIPELINE_PROMPT_BUS')
+    if _bus_cfg:
+        import json as _json
+        import sys as _sys
+        import time as _time
+        _bc = _json.loads(_bus_cfg)
+        if _bc['scripts_dir'] not in _sys.path:
+            _sys.path.insert(0, _bc['scripts_dir'])
+        import pipeline_bus as _pb
+        _prompt = _pb.pull(_bc['run_id'], _bc['stage'], timeout=_bc.get('timeout', 600.0),
+                           host=_bc['host'], port=_bc['port']).decode('utf-8')
+        print(f"Prompt received over pipeline bus: {_prompt!r}")
+        args.text_prompt = _prompt
+        texts = [_prompt] * args.num_samples
+        if args.output_dir == '':
+            out_path = os.path.join(os.path.dirname(args.model_path),
+                                    'samples_{}_{}_seed{}'.format(name, niter, args.seed))
+            out_path += '_' + _prompt.replace(' ', '_').replace('.', '')
+        _start_file = os.environ.get('PIPELINE_START_FILE')
+        if _start_file:
+            with open(_start_file, 'w') as _f:
+                _f.write(repr(_time.time()))
+
     motion_shape = (args.batch_size, model.njoints, model.nfeats, n_frames)
 
     if is_using_data:
@@ -190,6 +224,14 @@ def main(args=None):
     all_text = all_text[:total_num_samples]
     all_lengths = np.concatenate(all_lengths, axis=0)[:total_num_samples]
 
+    # --frame-pipeline mode (run_text2hugs.py): hand the joints to the coordinate converter
+    # one frame at a time on the pipeline bus, right after sampling -- before the results
+    # file and the preview mp4s below are written, so those don't delay the downstream stages.
+    # MDM denoises all frames jointly, so no frame is final before this point.
+    _frame_bus = os.environ.get('PIPELINE_FRAME_BUS')
+    if _frame_bus:
+        _emit_frames_to_bus(_frame_bus, all_motions[0], int(all_lengths[0]), all_text[0])
+
     if os.path.exists(out_path):
         shutil.rmtree(out_path)
     os.makedirs(out_path)
@@ -250,6 +292,36 @@ def main(args=None):
     print(f'[Done] Results are at [{abs_path}]')
 
     return out_path
+
+
+def _emit_frames_to_bus(bus_cfg_json, motion, length, text):
+    """Push MDM's joint trajectory onto the pipeline bus as a per-frame stream.
+    motion: (22, 3, nframes). Item 0 is a header with the clip length and the root
+    (pelvis) trajectory -- the converter needs trajectory-level statistics (centering,
+    ground snap) before it can convert frame 0, and they are known here since sampling
+    has finished. Items 1..length are one (22, 3) joint frame each, then end-of-stream."""
+    import io
+    import json
+    import sys
+    bc = json.loads(bus_cfg_json)
+    if bc['scripts_dir'] not in sys.path:
+        sys.path.insert(0, bc['scripts_dir'])
+    import pipeline_bus as pb
+    kw = dict(host=bc['host'], port=bc['port'])
+
+    joints = motion.transpose(2, 0, 1)[:length].astype(np.float32)   # (T, 22, 3)
+
+    def _pack(**arrays):
+        buf = io.BytesIO()
+        np.savez(buf, **arrays)
+        return buf.getvalue()
+
+    pb.seq_push(bc['run_id'], bc['stage'],
+                _pack(n_frames=np.int64(length), root_traj=joints[:, 0, :], text=np.array(text)), **kw)
+    for i in range(length):
+        pb.seq_push(bc['run_id'], bc['stage'], _pack(idx=np.int64(i), joints=joints[i]), **kw)
+    pb.seq_end(bc['run_id'], bc['stage'], **kw)
+    print(f"Streamed {length} joint frames to pipeline bus: run={bc['run_id']} stage={bc['stage']}")
 
 
 def save_multiple_samples(out_path, file_templates,  animations, fps, max_frames, no_dir=False):
