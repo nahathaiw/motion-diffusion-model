@@ -33,8 +33,8 @@ def main(args=None):
     fps = 12.5 if args.dataset == 'kit' else 20
     n_frames = min(max_frames, int(args.motion_length*fps))
     is_using_data = not any([args.input_text, args.text_prompt, args.action_file, args.action_name])
-    if args.context_len > 0:
-        is_using_data = True  # For prefix completion, we need to sample a prefix
+    if args.context_len > 0 and not args.prefix_motion:
+        is_using_data = True  # For prefix completion, we need to sample a prefix (unless --prefix_motion gives one)
     dist_util.setup_dist(args.device)
     if out_path == '':
         out_path = os.path.join(os.path.dirname(args.model_path),
@@ -138,7 +138,9 @@ def main(args=None):
         if texts is not None:
             model_kwargs['y']['text'] = texts
     else:
-        collate_args = [{'inp': torch.zeros(n_frames), 'tokens': None, 'lengths': n_frames}] * args.num_samples
+        # --prefix_motion (DiP): each autoregressive call generates pred_len frames, as in the dataset-prefix path
+        ar_len = args.pred_len if args.prefix_motion else n_frames
+        collate_args = [{'inp': torch.zeros(ar_len), 'tokens': None, 'lengths': ar_len}] * args.num_samples
         is_t2m = any([args.input_text, args.text_prompt])
         if is_t2m:
             # t2m
@@ -149,6 +151,11 @@ def main(args=None):
             collate_args = [dict(arg, action=one_action, action_text=one_action_text) for
                             arg, one_action, one_action_text in zip(collate_args, action, action_text)]
         _, model_kwargs = collate(collate_args)
+        if args.prefix_motion:
+            _pref = np.load(args.prefix_motion)[:args.context_len].astype(np.float32)   # (ctx, 263), un-normalized
+            _t2m = data.dataset.t2m_dataset
+            _pref = (_pref - _t2m.mean) / _t2m.std
+            model_kwargs['y']['prefix'] = torch.tensor(_pref.T).float().unsqueeze(0).unsqueeze(2).repeat(args.num_samples, 1, 1, 1)  # [bs, 263, 1, ctx]
 
     model_kwargs['y'] = {key: val.to(dist_util.dev()) if torch.is_tensor(val) else val for key, val in model_kwargs['y'].items()}
     init_image = None    
@@ -175,6 +182,29 @@ def main(args=None):
         else:
             raise NotImplementedError('DiP model only supports BERT text encoder at the moment. If you implement this, please send a PR!')
     
+    def _hml_to_xyz(sample):
+        """Model output -> joint XYZ positions [bs, 22, 3, frames]. Root motion is integrated from the
+        first frame, so a prefix of the sequence converts to a prefix of the full result."""
+        if model.data_rep == 'hml_vec':
+            n_joints = 22 if sample.shape[1] == 263 else 21
+            sample = data.dataset.t2m_dataset.inv_transform(sample.cpu().permute(0, 2, 3, 1)).float()
+            sample = recover_from_ric(sample, n_joints)
+            sample = sample.view(-1, *sample.shape[2:]).permute(0, 2, 3, 1)
+
+        rot2xyz_pose_rep = 'xyz' if model.data_rep in ['xyz', 'hml_vec'] else model.data_rep
+        rot2xyz_mask = None if rot2xyz_pose_rep == 'xyz' else model_kwargs['y']['mask'].reshape(args.batch_size, n_frames).bool()
+        return model.rot2xyz(x=sample, mask=rot2xyz_mask, pose_rep=rot2xyz_pose_rep, glob=True, translation=True,
+                             jointstype='smpl', vertstrans=True, betas=None, beta=0, glob_rot=None,
+                             get_rotations_back=False)
+
+    # --frame-pipeline + DiP: stream each pred_len chunk to the pipeline bus the moment it is sampled,
+    # so downstream stages start while the next chunk is still being generated.
+    _frame_bus = os.environ.get('PIPELINE_FRAME_BUS')
+    chunk_streamer = None
+    if _frame_bus and args.autoregressive:
+        chunk_streamer = _ChunkStreamer(_frame_bus, _hml_to_xyz, n_frames, texts[0] if texts else '')
+        sample_cls.on_chunk = chunk_streamer.on_chunk
+
     for rep_i in range(args.num_repetitions):
         print(f'### Sampling [repetitions #{rep_i}]')
 
@@ -191,18 +221,7 @@ def main(args=None):
             const_noise=False,
         )
 
-        # Recover XYZ *positions* from HumanML3D vector representation
-        if model.data_rep == 'hml_vec':
-            n_joints = 22 if sample.shape[1] == 263 else 21
-            sample = data.dataset.t2m_dataset.inv_transform(sample.cpu().permute(0, 2, 3, 1)).float()
-            sample = recover_from_ric(sample, n_joints)
-            sample = sample.view(-1, *sample.shape[2:]).permute(0, 2, 3, 1)
-
-        rot2xyz_pose_rep = 'xyz' if model.data_rep in ['xyz', 'hml_vec'] else model.data_rep
-        rot2xyz_mask = None if rot2xyz_pose_rep == 'xyz' else model_kwargs['y']['mask'].reshape(args.batch_size, n_frames).bool()
-        sample = model.rot2xyz(x=sample, mask=rot2xyz_mask, pose_rep=rot2xyz_pose_rep, glob=True, translation=True,
-                               jointstype='smpl', vertstrans=True, betas=None, beta=0, glob_rot=None,
-                               get_rotations_back=False)
+        sample = _hml_to_xyz(sample)
 
         if args.unconstrained:
             all_text += ['unconstrained'] * args.num_samples
@@ -228,8 +247,7 @@ def main(args=None):
     # one frame at a time on the pipeline bus, right after sampling -- before the results
     # file and the preview mp4s below are written, so those don't delay the downstream stages.
     # MDM denoises all frames jointly, so no frame is final before this point.
-    _frame_bus = os.environ.get('PIPELINE_FRAME_BUS')
-    if _frame_bus:
+    if _frame_bus and chunk_streamer is None:
         _emit_frames_to_bus(_frame_bus, all_motions[0], int(all_lengths[0]), all_text[0])
 
     if os.path.exists(out_path):
@@ -294,34 +312,78 @@ def main(args=None):
     return out_path
 
 
-def _emit_frames_to_bus(bus_cfg_json, motion, length, text):
-    """Push MDM's joint trajectory onto the pipeline bus as a per-frame stream.
-    motion: (22, 3, nframes). Item 0 is a header with the clip length and the root
-    (pelvis) trajectory -- the converter needs trajectory-level statistics (centering,
-    ground snap) before it can convert frame 0, and they are known here since sampling
-    has finished. Items 1..length are one (22, 3) joint frame each, then end-of-stream."""
-    import io
-    import json
-    import sys
-    bc = json.loads(bus_cfg_json)
-    if bc['scripts_dir'] not in sys.path:
-        sys.path.insert(0, bc['scripts_dir'])
-    import pipeline_bus as pb
-    kw = dict(host=bc['host'], port=bc['port'])
+class _BusFramePusher:
+    """Writes the per-frame joint stream the streaming converter reads (see stream_smpl_converter.py):
+    a header item (clip length, root trajectory, text), then one (22, 3) joint frame per item, then EOS."""
 
-    joints = motion.transpose(2, 0, 1)[:length].astype(np.float32)   # (T, 22, 3)
+    def __init__(self, bus_cfg_json):
+        import json
+        import sys
+        self.bc = json.loads(bus_cfg_json)
+        if self.bc['scripts_dir'] not in sys.path:
+            sys.path.insert(0, self.bc['scripts_dir'])
+        import pipeline_bus as pb
+        self.pb = pb
+        self.kw = dict(host=self.bc['host'], port=self.bc['port'])
 
+    @staticmethod
     def _pack(**arrays):
+        import io
         buf = io.BytesIO()
         np.savez(buf, **arrays)
         return buf.getvalue()
 
-    pb.seq_push(bc['run_id'], bc['stage'],
-                _pack(n_frames=np.int64(length), root_traj=joints[:, 0, :], text=np.array(text)), **kw)
+    def header(self, n_frames, root_traj, text):
+        self.pb.seq_push(self.bc['run_id'], self.bc['stage'],
+                         self._pack(n_frames=np.int64(n_frames), root_traj=root_traj.astype(np.float32),
+                                    text=np.array(text)), **self.kw)
+
+    def frame(self, i, joints):
+        self.pb.seq_push(self.bc['run_id'], self.bc['stage'],
+                         self._pack(idx=np.int64(i), joints=joints.astype(np.float32)), **self.kw)
+
+    def end(self):
+        self.pb.seq_end(self.bc['run_id'], self.bc['stage'], **self.kw)
+
+
+def _emit_frames_to_bus(bus_cfg_json, motion, length, text):
+    """Whole-clip MDM: push the joint trajectory onto the pipeline bus as a per-frame stream.
+    motion: (22, 3, nframes). The header carries the full root (pelvis) trajectory -- the converter
+    needs trajectory-level statistics (centering, ground snap) before it can convert frame 0, and
+    they are known here since sampling has finished. Frames 0..length-1 follow, then end-of-stream."""
+    pusher = _BusFramePusher(bus_cfg_json)
+    joints = motion.transpose(2, 0, 1)[:length]   # (T, 22, 3)
+    pusher.header(length, joints[:, 0, :], text)
     for i in range(length):
-        pb.seq_push(bc['run_id'], bc['stage'], _pack(idx=np.int64(i), joints=joints[i]), **kw)
-    pb.seq_end(bc['run_id'], bc['stage'], **kw)
-    print(f"Streamed {length} joint frames to pipeline bus: run={bc['run_id']} stage={bc['stage']}")
+        pusher.frame(i, joints[i])
+    pusher.end()
+    print(f"Streamed {length} joint frames to pipeline bus: run={pusher.bc['run_id']} stage={pusher.bc['stage']}")
+
+
+class _ChunkStreamer:
+    """DiP: called with each freshly sampled pred_len chunk (normalized HML vectors); converts the
+    sequence so far to joint positions and pushes the new frames. Converting the concatenation (not
+    the chunk alone) keeps the integrated root motion continuous across chunks. The header's
+    root_traj covers only the first chunk, since later chunks don't exist yet -- the converter's
+    centering / ground-snap statistics come from those frames."""
+
+    def __init__(self, bus_cfg_json, to_xyz, n_frames, text):
+        self.pusher = _BusFramePusher(bus_cfg_json)
+        self.to_xyz, self.n_frames, self.text = to_xyz, n_frames, text
+        self.chunks, self.sent = [], 0
+
+    def on_chunk(self, chunk, i):
+        self.chunks.append(chunk)
+        xyz = self.to_xyz(torch.cat(self.chunks, dim=-1))        # [bs, 22, 3, frames so far]
+        joints = xyz[0].cpu().numpy().transpose(2, 0, 1)[:self.n_frames]
+        if self.sent == 0:
+            self.pusher.header(self.n_frames, joints[:, 0, :], self.text)
+        for k in range(self.sent, len(joints)):
+            self.pusher.frame(k, joints[k])
+        self.sent = len(joints)
+        print(f"Streamed chunk {i}: frames up to {self.sent}/{self.n_frames}")
+        if self.sent >= self.n_frames:
+            self.pusher.end()
 
 
 def save_multiple_samples(out_path, file_templates,  animations, fps, max_frames, no_dir=False):
@@ -377,7 +439,7 @@ def load_dataset(args, max_frames, n_frames):
                               batch_size=args.batch_size,
                               num_frames=max_frames,
                               split='test',
-                              hml_mode='train' if args.pred_len > 0 else 'text_only',  # We need to sample a prefix from the dataset
+                              hml_mode='train' if args.pred_len > 0 and not args.prefix_motion else 'text_only',  # 'train': sample a prefix from the dataset
                               fixed_len=args.pred_len + args.context_len, pred_len=args.pred_len, device=dist_util.dev())
     data.fixed_length = n_frames
     return data

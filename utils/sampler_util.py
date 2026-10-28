@@ -43,6 +43,7 @@ class AutoRegressiveSampler():
         self.sample_fn = sample_fn
         self.args = args
         self.required_frames = required_frames
+        self.on_chunk = None  # optional callback(chunk, i) fired as soon as each pred_len chunk is sampled
     
     def sample(self, model, shape, **kargs):
         bs = shape[0]
@@ -73,6 +74,8 @@ class AutoRegressiveSampler():
 
             # Buffer the sample
             samples_buf.append(sample.clone()[..., -self.args.pred_len:])
+            if self.on_chunk is not None:
+                self.on_chunk(samples_buf[-1], i)
 
             # Update the prefix
             cur_prefix = sample.clone()[..., -self.args.context_len:]

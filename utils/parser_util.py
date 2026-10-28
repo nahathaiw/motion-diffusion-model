@@ -227,6 +227,11 @@ def add_generate_options(parser):
                             "If no file is specified, will take action names from dataset.")
     group.add_argument("--text_prompt", default='', type=str,
                        help="A text prompt to be generated. If empty, will take text prompts from dataset.")
+    group.add_argument("--prefix_motion", default='', type=str,
+                       help="For the autoregressive (DiP) mode only! Path to a .npy of un-normalized HumanML3D "
+                            "vectors, shape (>=context_len, 263), used as the initial prefix instead of sampling one "
+                            "from the HumanML3D motion data. Needs only the dataset's mean/std, not the motions "
+                            "(e.g. assets/dip_standing_prefix.npy).")
     group.add_argument("--action_name", default='', type=str,
                        help="An action name to be generated. If empty, will take text prompts from dataset.")
     group.add_argument("--target_joint_names", default='DIMP_FINAL', type=str, help="Force single joint configuration by specifing the joints (coma separated). If None - will use the random mode for all end effectors.")
