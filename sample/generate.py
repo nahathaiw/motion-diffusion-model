@@ -268,6 +268,10 @@ def main(args=None):
     with open(npy_path.replace('.npy', '_len.txt'), 'w') as fw:
         fw.write('\n'.join([str(l) for l in all_lengths]))
 
+    if args.skip_visualization:
+        print(f'[Done] --skip_visualization: no preview mp4s. Results are at [{os.path.abspath(out_path)}]')
+        return out_path
+
     print(f"saving visualizations to [{out_path}]...")
     skeleton = paramUtil.kit_kinematic_chain if args.dataset == 'kit' else paramUtil.t2m_kinematic_chain
 

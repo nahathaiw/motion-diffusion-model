@@ -42,6 +42,7 @@ import sys
 import time
 from pathlib import Path
 
+import io
 import numpy as np
 import torch
 
@@ -51,6 +52,51 @@ from visualize.joints2smpl.src import config
 from visualize.joints2smpl.src.smplify import SMPLify3D
 import smplx
 import h5py
+
+
+def run_ik(args, bus, bkw, phases, smplmodel, rotate_motion, rot_kw, offset, pack, n_frames):
+    """Analytic IK, one frame at a time. The first --ik-beta-frames frames are buffered so the SMPL
+    shape can be fit once (a DiP chunk arrives all at once, so this adds no waiting); every frame
+    after that is converted and pushed the moment it arrives."""
+    from sample.analytic_ik import joints_to_smpl_pose, smpl_rest_joints, fit_betas
+    log, rest, betas = [], None, None
+    pending = []                       # [(idx, joints, pull epoch)] waiting for the shape fit
+    eos = False
+
+    def convert(idx, joints, in_epoch):
+        t0 = time.perf_counter()
+        with phases.phase('compute'):
+            go, bp = joints_to_smpl_pose(joints[None], rest)
+            out = rotate_motion(dict(global_orient=go, body_pose=bp, transl=joints[0:1], betas=betas),
+                                **rot_kw, center=False, tx=0, ty=0, tz=0, ground=None)
+            out['transl'] = out['transl'] + offset
+        fit_s = time.perf_counter() - t0
+        with phases.phase('write'):
+            bus.seq_push(args.bus_run_id, args.out_stage,
+                         pack(idx=np.int64(idx), global_orient=out['global_orient'][0],
+                              body_pose=out['body_pose'][0], transl=out['transl'][0], betas=out['betas']), **bkw)
+        log.append(dict(idx=idx, in_epoch=in_epoch, out_epoch=time.time(), fit_s=round(fit_s, 5), window=1))
+
+    while not eos:
+        with phases.phase('read'):
+            raw = bus.seq_pull(args.bus_run_id, args.in_stage, timeout=args.bus_timeout, **bkw)
+        if raw is None:
+            eos = True
+        else:
+            item = np.load(io.BytesIO(raw))
+            pending.append((int(item['idx']), item['joints'].astype(np.float32), time.time()))
+        if rest is None and (len(pending) >= min(args.ik_beta_frames, n_frames) or (eos and pending)):
+            with phases.phase('compute'):
+                betas = fit_betas(smplmodel, np.stack([p[1] for p in pending]))
+                rest = smpl_rest_joints(smplmodel, betas)
+        if rest is not None:
+            for idx, joints, in_epoch in pending:
+                convert(idx, joints, in_epoch)
+            pending = []
+    print(f"IK: converted {len(log)}/{n_frames} frames -> bus stage {args.out_stage}")
+    if args.frame_log_out:
+        Path(args.frame_log_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.frame_log_out).write_text(json.dumps(log))
 
 
 def main():
@@ -66,6 +112,11 @@ def main():
     p.add_argument('--device_id', type=int, default=0)
     p.add_argument('--num_iters', type=int, default=150, help='SMPLify iterations for frame 0 (cold start)')
     p.add_argument('--warm_iters', type=int, default=16, help='SMPLify iterations for warm-started windows (all but the first)')
+    p.add_argument('--method', choices=['smplify', 'ik'], default='smplify',
+                   help="'ik': analytic joints->SMPL (sample/analytic_ik.py), no optimization, strictly per-frame; "
+                        "shape betas are fit once from the first --ik-beta-frames frames. 'smplify': windowed SMPLify-3D.")
+    p.add_argument('--ik-beta-frames', type=int, default=40,
+                   help="--method ik: frames buffered at the start to fit the SMPL shape (DiP's first chunk = 40)")
     p.add_argument('--window', type=int, default=16, help='frames fit per batched SMPLify call (1 = per-frame)')
     p.add_argument('--rx', type=float, default=90.0)
     p.add_argument('--ry', type=float, default=0.0)
@@ -104,8 +155,8 @@ def main():
     mean_shape = torch.from_numpy(mean['shape'][:]).unsqueeze(0).float().to(device)  # (1, 10)
     cam_zero = torch.zeros(1, 3, device=device)
     confidence = torch.ones(22, device=device)
-    smplify = SMPLify3D(smplxmodel=smplmodel, batch_size=W, joints_category="AMASS",
-                        num_iters=args.num_iters, device=device)
+    smplify = None if args.method == 'ik' else SMPLify3D(
+        smplxmodel=smplmodel, batch_size=W, joints_category="AMASS", num_iters=args.num_iters, device=device)
     mark_ready()
 
     # ---- header ----
@@ -131,6 +182,13 @@ def main():
     bus.seq_push(args.bus_run_id, args.out_stage,
                  pack(n_frames=np.int64(n_frames), transl_mean=full.mean(axis=0).astype(np.float32),
                       text=hdr['text']), **bkw)
+
+    if args.method == 'ik':
+        run_ik(args, bus, bkw, phases, smplmodel, rotate_motion, rot_kw, offset, pack, n_frames)
+        bus.seq_end(args.bus_run_id, args.out_stage, **bkw)
+        if args.phase_timing_out:
+            phases.save(args.phase_timing_out)
+        return
 
     # ---- frames, W at a time ----
     prev_pose, prev_shape = mean_pose, mean_shape     # warm start, (1, 72) / (1, 10)

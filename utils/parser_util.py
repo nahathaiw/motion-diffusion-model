@@ -227,6 +227,10 @@ def add_generate_options(parser):
                             "If no file is specified, will take action names from dataset.")
     group.add_argument("--text_prompt", default='', type=str,
                        help="A text prompt to be generated. If empty, will take text prompts from dataset.")
+    group.add_argument("--skip_visualization", action='store_true',
+                       help="Don't render the stick-figure preview mp4s (results.npy is still written). "
+                            "They are the slowest part of generate.py after sampling and nothing in the "
+                            "text-to-HUGS pipeline reads them.")
     group.add_argument("--prefix_motion", default='', type=str,
                        help="For the autoregressive (DiP) mode only! Path to a .npy of un-normalized HumanML3D "
                             "vectors, shape (>=context_len, 263), used as the initial prefix instead of sampling one "
