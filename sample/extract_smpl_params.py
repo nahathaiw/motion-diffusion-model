@@ -8,13 +8,24 @@ Runs on GPU if available (fast, ~10-30s); falls back to CPU (slow, ~5min).
 Must be run from the motion-diffusion-model repo root so that relative model paths
 (./body_models/...) resolve correctly.
 
-Usage:
+Usage (standalone, file-based):
     cd /path/to/motion-diffusion-model
     python sample/extract_smpl_params.py \
         --motion_data save/.../results.npy \
         --output     save/.../hugs_smpl_original.npz
+
+Usage (pipeline-bus mode, used by run_text2hugs.py by default): pass
+--bus-pull/--bus-push/--bus-run-id/--pipeline-bus-path instead of
+--motion_data/--output to read results.npy from and write the extracted npz
+to the pipeline bus (scripts/gst_stream_server.py in the main pipeline repo)
+instead of disk. --pipeline-bus-path is required for bus mode since
+pipeline_bus.py lives in that other repo, not here. --motion_data/--output
+still work standalone and can be combined with --bus-push (--archive) to
+also keep the conventional on-disk copy.
 """
 
+import io
+import os
 import sys
 import numpy as np
 import torch
@@ -29,19 +40,11 @@ import smplx
 import h5py
 
 
-def extract_smpl_params(
-    results_npy_path,
-    output_npz_path,
-    device_id=0,
-    cuda=True,
-    num_iters=150,
-):
-    results_npy_path = Path(results_npy_path)
-    output_npz_path  = Path(output_npz_path)
-
-    print(f"Loading MDM results from: {results_npy_path}")
-    results = np.load(str(results_npy_path), allow_pickle=True).item()
-
+def compute_smpl_params(results: dict, device_id=0, cuda=True, num_iters=150) -> dict:
+    """Pure compute: fit SMPL pose parameters to MDM's joint XYZ positions via
+    SMPLify-3D. Takes an already-loaded MDM `results` dict (results['motion'],
+    results['lengths']), returns a dict of output arrays -- no path/file I/O
+    here, so this is reusable from both file-based and bus-based main()."""
     motion = results['motion']           # (num_samples, 22, 3, nframes)
     length = int(results['lengths'][0])
     print(f"Motion shape: {motion.shape}  |  valid frames: {length}")
@@ -95,37 +98,101 @@ def extract_smpl_params(
     print(f"  transl        : {transl.shape}")
     print(f"  betas         : {betas.shape}")
 
-    output_npz_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(str(output_npz_path),
-             global_orient=global_orient,
-             body_pose=body_pose,
-             transl=transl,
-             betas=betas)
-    print(f"\n✓ Saved to: {output_npz_path}")
+    return dict(global_orient=global_orient, body_pose=body_pose, transl=transl, betas=betas)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--motion_data', '-m', required=True)
+    parser.add_argument('--motion_data', '-m', default=None)
     parser.add_argument('--output', '-o', default=None)
     parser.add_argument('--device_id', type=int, default=0)
     parser.add_argument('--cpu', action='store_true')
     parser.add_argument('--num_iters', type=int, default=150,
                         help='SMPLify-3D iterations (default: 150; use 50 for faster/slightly rougher fit)')
-
+    parser.add_argument('--bus-pull', default=None, metavar='STAGE',
+                        help='Pull results.npy from the pipeline bus (stage name) instead of --motion_data')
+    parser.add_argument('--bus-push', default=None, metavar='STAGE',
+                        help='Push the extracted npz onto the pipeline bus (stage name) instead of/in addition to --output')
+    parser.add_argument('--bus-run-id', default=None)
+    parser.add_argument('--bus-host', default='127.0.0.1')
+    parser.add_argument('--bus-port', type=int, default=9977)
+    parser.add_argument('--bus-timeout', type=float, default=120.0)
+    parser.add_argument('--pipeline-bus-path', default=None,
+                        help='Directory containing pipeline_bus.py (lives in the main pipeline repo, not here)')
+    parser.add_argument('--phase-timing-out', default=None, type=Path,
+                        help='Write read/compute/write phase timings (JSON) to this path')
     args = parser.parse_args()
 
-    motion_path = Path(args.motion_data)
-    output_path = Path(args.output) if args.output else motion_path.parent / 'hugs_smpl_original.npz'
+    if not args.bus_pull and not args.motion_data:
+        parser.error('one of --motion_data or --bus-pull is required')
+
+    bus = phases = None
+    if args.pipeline_bus_path and args.pipeline_bus_path not in sys.path:
+        sys.path.insert(0, args.pipeline_bus_path)
+
+    if args.bus_pull or args.bus_push:
+        if not args.pipeline_bus_path:
+            parser.error('--pipeline-bus-path is required with --bus-pull/--bus-push')
+        import pipeline_bus as bus
+
+    if args.phase_timing_out:
+        if not args.pipeline_bus_path:
+            # PhaseTimer lives alongside pipeline_bus.py in the main repo.
+            parser.error('--phase-timing-out requires --pipeline-bus-path (for pipeline_profiling.py)')
+        from pipeline_profiling import PhaseTimer
+        phases = PhaseTimer()
+
+    import contextlib
+    null_ctx = contextlib.nullcontext
+
     cuda = (not args.cpu) and torch.cuda.is_available()
 
-    extract_smpl_params(
-        results_npy_path=motion_path,
-        output_npz_path=output_path,
-        device_id=args.device_id,
-        cuda=cuda,
-        num_iters=args.num_iters,
-    )
+    # Init (interpreter start, imports) done. The SMPL body model is built inside
+    # compute_smpl_params because its batch size is the clip length, so that
+    # setup is counted as runtime.
+    _ready_file = os.environ.get('PIPELINE_READY_FILE')
+    if _ready_file:
+        import time as _time
+        with open(_ready_file, 'w') as _f:
+            _f.write(repr(_time.time()))
+
+    with (phases.phase('read') if phases else null_ctx()):
+        if args.bus_pull:
+            payload = bus.pull(args.bus_run_id, args.bus_pull, timeout=args.bus_timeout,
+                                host=args.bus_host, port=args.bus_port)
+            results = np.load(io.BytesIO(payload), allow_pickle=True).item()
+        else:
+            motion_path = Path(args.motion_data)
+            print(f"Loading MDM results from: {motion_path}")
+            results = np.load(str(motion_path), allow_pickle=True).item()
+
+    with (phases.phase('compute') if phases else null_ctx()):
+        out = compute_smpl_params(
+            results, device_id=args.device_id, cuda=cuda, num_iters=args.num_iters,
+        )
+
+    with (phases.phase('write') if phases else null_ctx()):
+        if args.bus_push:
+            buf = io.BytesIO()
+            np.savez(buf, **out)
+            bus.push(args.bus_run_id, args.bus_push, buf.getvalue(),
+                     archive=bool(args.output), archive_path=args.output,
+                     host=args.bus_host, port=args.bus_port)
+            print(f"\n✓ Pushed extracted SMPL params to bus: run={args.bus_run_id} stage={args.bus_push}")
+        elif args.output:
+            output_path = Path(args.output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(str(output_path), **out)
+            print(f"\n✓ Saved to: {output_path}")
+        else:
+            motion_path = Path(args.motion_data)
+            output_path = motion_path.parent / 'hugs_smpl_original.npz'
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(str(output_path), **out)
+            print(f"\n✓ Saved to: {output_path}")
+
+    if phases:
+        phases.save(args.phase_timing_out)
 
 
 if __name__ == '__main__':
